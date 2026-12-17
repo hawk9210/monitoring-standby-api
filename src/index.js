@@ -1,16 +1,51 @@
 import { Client } from "pg";
+import * as XLSX from "xlsx";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization"
 };
 
 function json(data, status = 200) {
-  return Response.json(data, {
-    status,
-    headers: corsHeaders
-  });
+  return Response.json(data, { status, headers: corsHeaders });
+}
+
+function normalize(value) {
+  return String(value ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function normalizeTID(value) {
+  if (value === null || value === undefined) return "";
+  return String(value).trim();
+}
+
+function parseTimestamp(value, fallback) {
+  if (value === null || value === undefined || value === "") {
+    return fallback;
+  }
+
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return value;
+  }
+
+  if (typeof value === "number") {
+    const parsed = XLSX.SSF.parse_date_code(value);
+    if (!parsed) throw new Error("Format TIMESTAMP Excel tidak valid.");
+
+    return new Date(Date.UTC(
+      parsed.y, parsed.m - 1, parsed.d,
+      parsed.H, parsed.M, Math.floor(parsed.S)
+    ));
+  }
+
+  const date = new Date(String(value).trim());
+
+  if (isNaN(date.getTime())) {
+    throw new Error(`TIMESTAMP tidak valid: ${value}`);
+  }
+
+  return date;
 }
 
 async function queryDatabase(env, sql, params = []) {
@@ -20,10 +55,305 @@ async function queryDatabase(env, sql, params = []) {
 
   try {
     await client.connect();
-    const result = await client.query(sql, params);
-    return result;
+    return await client.query(sql, params);
   } finally {
     await client.end().catch(() => {});
+  }
+}
+
+async function processUpload(request, env) {
+  // Autentikasi upload
+  if (!env.UPLOAD_API_KEY) {
+    return json({
+      success: false,
+      error: "UPLOAD_API_KEY belum dikonfigurasi."
+    }, 500);
+  }
+
+  const authorization = request.headers.get("Authorization");
+
+  if (authorization !== `Bearer ${env.UPLOAD_API_KEY}`) {
+    return json({
+      success: false,
+      error: "Akses upload tidak diizinkan."
+    }, 401);
+  }
+
+  const form = await request.formData();
+  const file = form.get("file");
+
+  if (!file || typeof file.arrayBuffer !== "function") {
+    return json({
+      success: false,
+      error: "File Excel tidak ditemukan. Gunakan field bernama file."
+    }, 400);
+  }
+
+  const filename = String(file.name || "realtime.xlsx");
+  const uploadedAt = new Date();
+
+  let uploadId = null;
+  let client = null;
+  let transactionStarted = false;
+
+  try {
+    // Catat percobaan upload
+    const history = await queryDatabase(
+      env,
+      `INSERT INTO upload_history
+        (filename, uploaded_at, process_status)
+       VALUES ($1, $2, 'PROCESSING')
+       RETURNING id`,
+      [filename, uploadedAt]
+    );
+
+    uploadId = history.rows[0].id;
+
+    // Baca Excel
+    const buffer = await file.arrayBuffer();
+
+    const workbook = XLSX.read(buffer, {
+      type: "array",
+      cellDates: true
+    });
+
+    const sheetName = workbook.SheetNames.includes("Sheet1")
+      ? "Sheet1"
+      : workbook.SheetNames[0];
+
+    if (!sheetName) throw new Error("Sheet Excel tidak ditemukan.");
+
+    const sheet = workbook.Sheets[sheetName];
+
+    const rows = XLSX.utils.sheet_to_json(sheet, {
+      header: 1,
+      defval: null,
+      raw: true
+    });
+
+    // Deteksi baris header secara dinamis
+    let headerIndex = -1;
+    let columns = {};
+
+    for (let i = 0; i < Math.min(rows.length, 30); i++) {
+      const headers = rows[i].map(normalize);
+
+      const tidIndex = headers.indexOf("TID");
+      const statusIndex = headers.indexOf("STATUSCHECK");
+
+      if (tidIndex >= 0 && statusIndex >= 0) {
+        headerIndex = i;
+
+        columns = {
+          tid: tidIndex,
+          status: statusIndex,
+          uniqueId: headers.indexOf("UNIQUEID"),
+          timestamp: headers.indexOf("TIMESTAMP")
+        };
+
+        break;
+      }
+    }
+
+    if (headerIndex < 0) {
+      throw new Error(
+        "Header TID dan STATUS_CHECK tidak ditemukan."
+      );
+    }
+
+    // Ambil master merchant aktif
+    client = new Client({
+      connectionString: env.HYPERDRIVE.connectionString
+    });
+
+    await client.connect();
+
+    const masterResult = await client.query(
+      `SELECT tid
+       FROM master_merchants
+       WHERE is_active = true`
+    );
+
+    const masterTids = new Set(
+      masterResult.rows.map(row => normalizeTID(row.tid))
+    );
+
+    const latestByTid = new Map();
+
+    let totalRows = 0;
+    let matchedRows = 0;
+    let ignoredRows = 0;
+
+    // Baca seluruh baris realtime
+    for (let i = headerIndex + 1; i < rows.length; i++) {
+      const row = rows[i];
+
+      if (!row || row.every(value =>
+        value === null || value === undefined || value === ""
+      )) {
+        continue;
+      }
+
+      const tid = normalizeTID(row[columns.tid]);
+
+      if (!tid) continue;
+
+      totalRows++;
+
+      const status = String(
+        row[columns.status] ?? ""
+      ).trim().toUpperCase();
+
+      // Status tidak valid membatalkan seluruh upload
+      if (status !== "OK" && status !== "NOT OK") {
+        throw new Error(
+          `Status tidak valid pada baris Excel ${i + 1}: "${status}".`
+        );
+      }
+
+      if (!masterTids.has(tid)) {
+        ignoredRows++;
+        continue;
+      }
+
+      matchedRows++;
+
+      const uniqueId = columns.uniqueId >= 0
+        ? String(row[columns.uniqueId] ?? "").trim()
+        : "";
+
+      const timestamp = columns.timestamp >= 0
+        ? parseTimestamp(row[columns.timestamp], uploadedAt)
+        : uploadedAt;
+
+      const record = {
+        tid,
+        status,
+        uniqueId,
+        timestamp,
+        rowNumber: i + 1
+      };
+
+      const previous = latestByTid.get(tid);
+
+      if (
+        !previous ||
+        timestamp.getTime() > previous.timestamp.getTime() ||
+        (
+          timestamp.getTime() === previous.timestamp.getTime() &&
+          i + 1 > previous.rowNumber
+        )
+      ) {
+        latestByTid.set(tid, record);
+      }
+    }
+
+    if (latestByTid.size === 0) {
+      throw new Error(
+        "Tidak ada TID master yang cocok dengan data realtime."
+      );
+    }
+
+    const finalRows = Array.from(latestByTid.values());
+
+    const okCount = finalRows.filter(
+      row => row.status === "OK"
+    ).length;
+
+    const notOkCount = finalRows.filter(
+      row => row.status === "NOT OK"
+    ).length;
+
+    // Transaksi: ganti data aktif secara keseluruhan
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    await client.query("DELETE FROM realtime_current");
+
+    for (const row of finalRows) {
+      await client.query(
+        `INSERT INTO realtime_current
+          (tid, unique_id, status_check, source_timestamp,
+           upload_id, row_number, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+        [
+          row.tid,
+          row.uniqueId,
+          row.status,
+          row.timestamp,
+          uploadId,
+          row.rowNumber
+        ]
+      );
+    }
+
+    await client.query(
+      `UPDATE upload_history
+       SET process_status = 'SUCCESS',
+           total_rows = $1,
+           matched_rows = $2,
+           matched_tid_count = $3,
+           ok_count = $4,
+           not_ok_count = $5,
+           ignored_rows = $6,
+           error_message = NULL
+       WHERE id = $7`,
+      [
+        totalRows,
+        matchedRows,
+        finalRows.length,
+        okCount,
+        notOkCount,
+        ignoredRows,
+        uploadId
+      ]
+    );
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return json({
+      success: true,
+      message: "Upload realtime berhasil.",
+      data: {
+        upload_id: uploadId,
+        filename,
+        total_rows: totalRows,
+        matched_rows: matchedRows,
+        matched_tid_count: finalRows.length,
+        ok_count: okCount,
+        not_ok_count: notOkCount,
+        ignored_rows: ignoredRows
+      }
+    });
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+
+    // Catat kegagalan tanpa mengubah data realtime sebelumnya
+    if (uploadId !== null) {
+      await queryDatabase(
+        env,
+        `UPDATE upload_history
+         SET process_status = 'FAILED',
+             error_message = $1
+         WHERE id = $2`,
+        [String(error.message).slice(0, 2000), uploadId]
+      ).catch(() => {});
+    }
+
+    return json({
+      success: false,
+      message: "Upload gagal. Data realtime sebelumnya tetap dipertahankan.",
+      error: error.message
+    }, 400);
+
+  } finally {
+    if (client) {
+      await client.end().catch(() => {});
+    }
   }
 }
 
@@ -37,7 +367,12 @@ export default {
     }
 
     try {
-      // 1. Tes koneksi database
+      // Upload Excel
+      if (path === "/api/admin/upload" && request.method === "POST") {
+        return await processUpload(request, env);
+      }
+
+      // Tes database
       if (path === "/api/test-db") {
         const result = await queryDatabase(
           env,
@@ -55,38 +390,29 @@ export default {
         });
       }
 
-      // 2. Dashboard summary
+      // Dashboard summary
       if (path === "/api/dashboard") {
         const result = await queryDatabase(
           env,
           `SELECT
-            (SELECT COUNT(*)
-             FROM master_merchants
+            (SELECT COUNT(*) FROM master_merchants
              WHERE is_active = true) AS total_master,
-
             COUNT(*) FILTER (
               WHERE rc.status_check = 'OK'
             ) AS ok_count,
-
             COUNT(*) FILTER (
               WHERE rc.status_check = 'NOT OK'
             ) AS not_ok_count,
-
-            MAX(uh.uploaded_at) AS last_upload_time,
-
-            (SELECT filename
-             FROM upload_history
+            (SELECT uploaded_at FROM upload_history
              WHERE process_status = 'SUCCESS'
-             ORDER BY uploaded_at DESC
-             LIMIT 1) AS last_filename
-
+             ORDER BY uploaded_at DESC LIMIT 1) AS last_upload_time,
+            (SELECT filename FROM upload_history
+             WHERE process_status = 'SUCCESS'
+             ORDER BY uploaded_at DESC LIMIT 1) AS last_filename
           FROM realtime_current rc
           JOIN master_merchants mm
             ON mm.tid = rc.tid
-           AND mm.is_active = true
-
-          LEFT JOIN upload_history uh
-            ON uh.id = rc.upload_id`
+           AND mm.is_active = true`
         );
 
         const row = result.rows[0];
@@ -103,7 +429,7 @@ export default {
         });
       }
 
-      // 3. Daftar merchant NOT OK
+      // Daftar NOT OK
       if (path === "/api/monitoring/not-ok") {
         const search = (url.searchParams.get("search") || "").trim();
         const limit = Math.min(
@@ -111,8 +437,7 @@ export default {
           500
         );
         const offset = Math.max(
-          Number(url.searchParams.get("offset")) || 0,
-          0
+          Number(url.searchParams.get("offset")) || 0, 0
         );
 
         const result = await queryDatabase(
