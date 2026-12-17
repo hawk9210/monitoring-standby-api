@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "monitoring-standby-api",
   "main": "src/index.js",
-  "compatibility_date": "2026-12-18",
+  "compatibility_date": "2025-03-01",
   "compatibility_flags": ["nodejs_compat"],
   "hyperdrive": [
     {
