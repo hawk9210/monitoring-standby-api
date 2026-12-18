@@ -29,17 +29,57 @@ function parseTimestamp(value, fallback) {
     return value;
   }
 
+  // Format tanggal serial Excel
   if (typeof value === "number") {
     const parsed = XLSX.SSF.parse_date_code(value);
-    if (!parsed) throw new Error("Format TIMESTAMP Excel tidak valid.");
+
+    if (!parsed) {
+      throw new Error("Format TIMESTAMP Excel tidak valid.");
+    }
 
     return new Date(Date.UTC(
-      parsed.y, parsed.m - 1, parsed.d,
-      parsed.H, parsed.M, Math.floor(parsed.S)
+      parsed.y,
+      parsed.m - 1,
+      parsed.d,
+      parsed.H,
+      parsed.M,
+      Math.floor(parsed.S)
     ));
   }
 
-  const date = new Date(String(value).trim());
+  const text = String(value).trim();
+
+  // Format Indonesia: DD/MM/YYYY HH:mm:ss
+  const indo = text.match(
+    /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+
+  if (indo) {
+    const day = Number(indo[1]);
+    const month = Number(indo[2]);
+    const year = Number(indo[3]);
+    const hour = Number(indo[4] || 0);
+    const minute = Number(indo[5] || 0);
+    const second = Number(indo[6] || 0);
+
+    const date = new Date(Date.UTC(
+      year, month - 1, day, hour, minute, second
+    ));
+
+    if (
+      date.getUTCFullYear() !== year ||
+      date.getUTCMonth() !== month - 1 ||
+      date.getUTCDate() !== day ||
+      hour > 23 || minute > 59 || second > 59
+    ) {
+      throw new Error(`TIMESTAMP tidak valid: ${value}`);
+    }
+
+    return date;
+  }
+
+  // Format tanggal standar lainnya
+  const date = new Date(text);
 
   if (isNaN(date.getTime())) {
     throw new Error(`TIMESTAMP tidak valid: ${value}`);
