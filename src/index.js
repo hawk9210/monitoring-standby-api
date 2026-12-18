@@ -1,6 +1,14 @@
 import { Client } from "pg";
 import * as XLSX from "xlsx";
 
+// =====================================================
+// CONFIGURATION
+// =====================================================
+
+const SESSION_DURATION_HOURS = 8;
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_WINDOW_MINUTES = 15;
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -8,16 +16,106 @@ const corsHeaders = {
 };
 
 function json(data, status = 200) {
-  return Response.json(data, { status, headers: corsHeaders });
+  return Response.json(data, {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Cache-Control": "no-store"
+    }
+  });
 }
 
+// =====================================================
+// GENERAL HELPERS
+// =====================================================
+
 function normalize(value) {
-  return String(value ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return String(value ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
 }
 
 function normalizeTID(value) {
   if (value === null || value === undefined) return "";
   return String(value).trim();
+}
+
+async function queryDatabase(env, sql, params = []) {
+  const client = new Client({
+    connectionString: env.HYPERDRIVE.connectionString
+  });
+
+  try {
+    await client.connect();
+    return await client.query(sql, params);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+function getClientIP(request) {
+  return request.headers.get("CF-Connecting-IP") || "unknown";
+}
+
+function getBearerToken(request) {
+  const authorization = request.headers.get("Authorization") || "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes)
+    .map(byte => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function sha256(value) {
+  const encoded = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+// HMAC untuk verifikasi PIN tanpa menyimpan PIN asli di database
+async function createPinDigest(pin, secret) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(pin)
+  );
+
+  return bytesToHex(new Uint8Array(signature));
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+
+  let difference = a.length ^ b.length;
+  const length = Math.max(a.length, b.length);
+
+  for (let i = 0; i < length; i++) {
+    difference |=
+      (a.charCodeAt(i) || 0) ^
+      (b.charCodeAt(i) || 0);
+  }
+
+  return difference === 0;
+}
+
+function generateSessionToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+
+  return bytesToHex(bytes);
 }
 
 function parseTimestamp(value, fallback) {
@@ -29,7 +127,6 @@ function parseTimestamp(value, fallback) {
     return value;
   }
 
-  // Format tanggal serial Excel
   if (typeof value === "number") {
     const parsed = XLSX.SSF.parse_date_code(value);
 
@@ -49,7 +146,6 @@ function parseTimestamp(value, fallback) {
 
   const text = String(value).trim();
 
-  // Format Indonesia: DD/MM/YYYY HH:mm:ss
   const indo = text.match(
     /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
   );
@@ -63,14 +159,21 @@ function parseTimestamp(value, fallback) {
     const second = Number(indo[6] || 0);
 
     const date = new Date(Date.UTC(
-      year, month - 1, day, hour, minute, second
+      year,
+      month - 1,
+      day,
+      hour,
+      minute,
+      second
     ));
 
     if (
       date.getUTCFullYear() !== year ||
       date.getUTCMonth() !== month - 1 ||
       date.getUTCDate() !== day ||
-      hour > 23 || minute > 59 || second > 59
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
     ) {
       throw new Error(`TIMESTAMP tidak valid: ${value}`);
     }
@@ -78,7 +181,6 @@ function parseTimestamp(value, fallback) {
     return date;
   }
 
-  // Format tanggal standar lainnya
   const date = new Date(text);
 
   if (isNaN(date.getTime())) {
@@ -88,38 +190,291 @@ function parseTimestamp(value, fallback) {
   return date;
 }
 
-async function queryDatabase(env, sql, params = []) {
-  const client = new Client({
-    connectionString: env.HYPERDRIVE.connectionString
-  });
+// =====================================================
+// ADMIN LOGIN
+// =====================================================
 
-  try {
-    await client.connect();
-    return await client.query(sql, params);
-  } finally {
-    await client.end().catch(() => {});
-  }
-}
-
-async function processUpload(request, env) {
-  // Autentikasi upload
-  if (!env.UPLOAD_API_KEY) {
+async function adminLogin(request, env) {
+  if (!env.ADMIN_PIN || !env.ADMIN_SESSION_SECRET) {
     return json({
       success: false,
-      error: "UPLOAD_API_KEY belum dikonfigurasi."
+      error: "ADMIN_PIN atau ADMIN_SESSION_SECRET belum dikonfigurasi."
     }, 500);
   }
 
-  const authorization = request.headers.get("Authorization");
-
-  if (authorization !== `Bearer ${env.UPLOAD_API_KEY}`) {
+  if (env.ADMIN_SESSION_SECRET.length < 32) {
     return json({
       success: false,
-      error: "Akses upload tidak diizinkan."
+      error: "ADMIN_SESSION_SECRET minimal 32 karakter."
+    }, 500);
+  }
+
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({
+      success: false,
+      error: "Format permintaan login tidak valid."
+    }, 400);
+  }
+
+  const pin = String(body.pin ?? "");
+
+  if (!/^\d{4,12}$/.test(pin)) {
+    return json({
+      success: false,
+      error: "PIN harus terdiri dari 4 sampai 12 angka."
+    }, 400);
+  }
+
+  const ip = getClientIP(request);
+
+  try {
+    // Hitung percobaan login secara atomik
+    const attemptResult = await queryDatabase(
+      env,
+      `INSERT INTO admin_login_attempts
+        (ip_address, attempt_count, window_started_at)
+       VALUES ($1, 1, NOW())
+       ON CONFLICT (ip_address)
+       DO UPDATE SET
+         attempt_count = CASE
+           WHEN admin_login_attempts.window_started_at
+             <= NOW() - INTERVAL '15 minutes'
+           THEN 1
+           ELSE admin_login_attempts.attempt_count + 1
+         END,
+         window_started_at = CASE
+           WHEN admin_login_attempts.window_started_at
+             <= NOW() - INTERVAL '15 minutes'
+           THEN NOW()
+           ELSE admin_login_attempts.window_started_at
+         END,
+         blocked_until = CASE
+           WHEN admin_login_attempts.window_started_at
+             <= NOW() - INTERVAL '15 minutes'
+           THEN NULL
+           WHEN admin_login_attempts.attempt_count + 1 >= 5
+           THEN NOW() + INTERVAL '15 minutes'
+           ELSE admin_login_attempts.blocked_until
+         END
+       RETURNING attempt_count, blocked_until`,
+      [ip]
+    );
+
+    const attempt = attemptResult.rows[0];
+
+    if (
+      attempt.blocked_until &&
+      new Date(attempt.blocked_until).getTime() > Date.now()
+    ) {
+      return json({
+        success: false,
+        error: "Terlalu banyak percobaan login. Coba lagi setelah 15 menit."
+      }, 429);
+    }
+
+    const expected = await createPinDigest(
+      env.ADMIN_PIN,
+      env.ADMIN_SESSION_SECRET
+    );
+
+    const received = await createPinDigest(
+      pin,
+      env.ADMIN_SESSION_SECRET
+    );
+
+    if (!constantTimeEqual(expected, received)) {
+      return json({
+        success: false,
+        error: "PIN admin salah.",
+        remaining_attempts: Math.max(
+          0,
+          LOGIN_MAX_ATTEMPTS - Number(attempt.attempt_count)
+        )
+      }, 401);
+    }
+
+    // Login berhasil: hapus penghitung percobaan
+    await queryDatabase(
+      env,
+      `DELETE FROM admin_login_attempts
+       WHERE ip_address = $1`,
+      [ip]
+    );
+
+    // Buat token sesi
+    const token = generateSessionToken();
+    const tokenHash = await sha256(token);
+
+    const session = await queryDatabase(
+      env,
+      `INSERT INTO admin_sessions
+        (token_hash, expires_at, ip_address)
+       VALUES (
+         $1,
+         NOW() + INTERVAL '8 hours',
+         $2
+       )
+       RETURNING id, created_at, expires_at`,
+      [tokenHash, ip]
+    );
+
+    return json({
+      success: true,
+      message: "Login admin berhasil.",
+      data: {
+        token,
+        token_type: "Bearer",
+        expires_in: SESSION_DURATION_HOURS * 60 * 60,
+        created_at: session.rows[0].created_at,
+        expires_at: session.rows[0].expires_at
+      }
+    });
+
+  } catch (error) {
+    console.error("Login error:", error.message);
+
+    return json({
+      success: false,
+      error: "Terjadi kesalahan saat login."
+    }, 500);
+  }
+}
+
+// =====================================================
+// ADMIN SESSION VALIDATION
+// =====================================================
+
+async function validateAdminSession(request, env) {
+  const token = getBearerToken(request);
+
+  if (!token || token.length !== 64) {
+    return null;
+  }
+
+  const tokenHash = await sha256(token);
+
+  const result = await queryDatabase(
+    env,
+    `SELECT id, expires_at
+     FROM admin_sessions
+     WHERE token_hash = $1
+       AND revoked_at IS NULL
+       AND expires_at > NOW()
+     LIMIT 1`,
+    [tokenHash]
+  );
+
+  return result.rows[0] || null;
+}
+
+async function checkAdminSession(request, env) {
+  try {
+    const session = await validateAdminSession(request, env);
+
+    if (!session) {
+      return json({
+        success: false,
+        error: "Sesi admin tidak valid atau sudah kedaluwarsa."
+      }, 401);
+    }
+
+    return json({
+      success: true,
+      message: "Sesi admin aktif.",
+      data: {
+        expires_at: session.expires_at
+      }
+    });
+
+  } catch (error) {
+    console.error("Session error:", error.message);
+
+    return json({
+      success: false,
+      error: "Gagal memeriksa sesi admin."
+    }, 500);
+  }
+}
+
+// =====================================================
+// ADMIN LOGOUT
+// =====================================================
+
+async function adminLogout(request, env) {
+  try {
+    const token = getBearerToken(request);
+
+    if (!token || token.length !== 64) {
+      return json({
+        success: false,
+        error: "Token tidak ditemukan."
+      }, 401);
+    }
+
+    const tokenHash = await sha256(token);
+
+    const result = await queryDatabase(
+      env,
+      `UPDATE admin_sessions
+       SET revoked_at = NOW()
+       WHERE token_hash = $1
+         AND revoked_at IS NULL
+       RETURNING id`,
+      [tokenHash]
+    );
+
+    if (result.rowCount === 0) {
+      return json({
+        success: false,
+        error: "Sesi tidak ditemukan atau sudah dicabut."
+      }, 401);
+    }
+
+    return json({
+      success: true,
+      message: "Logout berhasil."
+    });
+
+  } catch (error) {
+    console.error("Logout error:", error.message);
+
+    return json({
+      success: false,
+      error: "Gagal melakukan logout."
+    }, 500);
+  }
+}
+
+// =====================================================
+// UPLOAD EXCEL
+// =====================================================
+
+async function processUpload(request, env) {
+  // Validasi token sesi admin
+  const session = await validateAdminSession(request, env);
+
+  if (!session) {
+    return json({
+      success: false,
+      error: "Upload ditolak. Sesi admin tidak valid."
     }, 401);
   }
 
-  const form = await request.formData();
+  let form;
+
+  try {
+    form = await request.formData();
+  } catch {
+    return json({
+      success: false,
+      error: "Format upload tidak valid."
+    }, 400);
+  }
+
   const file = form.get("file");
 
   if (!file || typeof file.arrayBuffer !== "function") {
@@ -161,7 +516,9 @@ async function processUpload(request, env) {
       ? "Sheet1"
       : workbook.SheetNames[0];
 
-    if (!sheetName) throw new Error("Sheet Excel tidak ditemukan.");
+    if (!sheetName) {
+      throw new Error("Sheet Excel tidak ditemukan.");
+    }
 
     const sheet = workbook.Sheets[sheetName];
 
@@ -171,7 +528,7 @@ async function processUpload(request, env) {
       raw: true
     });
 
-    // Deteksi baris header secara dinamis
+    // Deteksi header otomatis
     let headerIndex = -1;
     let columns = {};
 
@@ -201,7 +558,6 @@ async function processUpload(request, env) {
       );
     }
 
-    // Ambil master merchant aktif
     client = new Client({
       connectionString: env.HYPERDRIVE.connectionString
     });
@@ -224,7 +580,7 @@ async function processUpload(request, env) {
     let matchedRows = 0;
     let ignoredRows = 0;
 
-    // Baca seluruh baris realtime
+    // Proses seluruh data Excel
     for (let i = headerIndex + 1; i < rows.length; i++) {
       const row = rows[i];
 
@@ -244,7 +600,6 @@ async function processUpload(request, env) {
         row[columns.status] ?? ""
       ).trim().toUpperCase();
 
-      // Status tidak valid membatalkan seluruh upload
       if (status !== "OK" && status !== "NOT OK") {
         throw new Error(
           `Status tidak valid pada baris Excel ${i + 1}: "${status}".`
@@ -304,7 +659,7 @@ async function processUpload(request, env) {
       row => row.status === "NOT OK"
     ).length;
 
-    // Transaksi: ganti data aktif secara keseluruhan
+    // Transaksi penggantian realtime
     await client.query("BEGIN");
     transactionStarted = true;
 
@@ -372,7 +727,6 @@ async function processUpload(request, env) {
       await client.query("ROLLBACK").catch(() => {});
     }
 
-    // Catat kegagalan tanpa mengubah data realtime sebelumnya
     if (uploadId !== null) {
       await queryDatabase(
         env,
@@ -397,33 +751,155 @@ async function processUpload(request, env) {
   }
 }
 
+// =====================================================
+// UPLOAD HISTORY
+// =====================================================
+
+async function getUploadHistory(request, env, url) {
+  const session = await validateAdminSession(request, env);
+
+  if (!session) {
+    return json({
+      success: false,
+      error: "Akses ditolak. Sesi admin tidak valid."
+    }, 401);
+  }
+
+  const limit = Math.min(
+    Math.max(Number(url.searchParams.get("limit")) || 20, 1),
+    100
+  );
+
+  const offset = Math.max(
+    Number(url.searchParams.get("offset")) || 0,
+    0
+  );
+
+  try {
+    const result = await queryDatabase(
+      env,
+      `SELECT
+         id,
+         filename,
+         uploaded_at,
+         process_status,
+         total_rows,
+         matched_rows,
+         matched_tid_count,
+         ok_count,
+         not_ok_count,
+         ignored_rows,
+         error_message
+       FROM upload_history
+       ORDER BY uploaded_at DESC, id DESC
+       LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+
+    const countResult = await queryDatabase(
+      env,
+      `SELECT COUNT(*) AS total
+       FROM upload_history`
+    );
+
+    return json({
+      success: true,
+      data: result.rows,
+      pagination: {
+        total: Number(countResult.rows[0].total),
+        limit,
+        offset,
+        has_more:
+          offset + result.rows.length <
+          Number(countResult.rows[0].total)
+      }
+    });
+
+  } catch (error) {
+    console.error("Upload history error:", error.message);
+
+    return json({
+      success: false,
+      error: "Gagal mengambil riwayat upload."
+    }, 500);
+  }
+}
+
+// =====================================================
+// MAIN ROUTER
+// =====================================================
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    const method = request.method;
 
-    if (request.method === "OPTIONS") {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      ...corsHeaders,
-      "Access-Control-Max-Age": "86400"
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...corsHeaders,
+          "Access-Control-Max-Age": "86400"
+        }
+      });
     }
-  });
-}
 
     try {
-      // Upload Excel
-      if (path === "/api/admin/upload" && request.method === "POST") {
+
+      // -----------------------------------------------
+      // ADMIN AUTHENTICATION
+      // -----------------------------------------------
+
+      if (
+        path === "/api/admin/login" &&
+        method === "POST"
+      ) {
+        return await adminLogin(request, env);
+      }
+
+      if (
+        path === "/api/admin/session" &&
+        method === "GET"
+      ) {
+        return await checkAdminSession(request, env);
+      }
+
+      if (
+        path === "/api/admin/logout" &&
+        method === "POST"
+      ) {
+        return await adminLogout(request, env);
+      }
+
+      // -----------------------------------------------
+      // PROTECTED ADMIN ENDPOINTS
+      // -----------------------------------------------
+
+      if (
+        path === "/api/admin/upload" &&
+        method === "POST"
+      ) {
         return await processUpload(request, env);
       }
 
-      // Tes database
-      if (path === "/api/test-db") {
+      if (
+        path === "/api/admin/upload-history" &&
+        method === "GET"
+      ) {
+        return await getUploadHistory(request, env, url);
+      }
+
+      // -----------------------------------------------
+      // TEST DATABASE
+      // -----------------------------------------------
+
+      if (path === "/api/test-db" && method === "GET") {
         const result = await queryDatabase(
           env,
-          `SELECT current_database() AS database_name,
-           COUNT(*) AS total_master
+          `SELECT
+             current_database() AS database_name,
+             COUNT(*) AS total_master
            FROM master_merchants
            WHERE is_active = true`
         );
@@ -436,8 +912,11 @@ export default {
         });
       }
 
-      // Dashboard summary
-      if (path === "/api/dashboard") {
+      // -----------------------------------------------
+      // DASHBOARD SUMMARY
+      // -----------------------------------------------
+
+      if (path === "/api/dashboard" && method === "GET") {
         const result = await queryDatabase(
           env,
           `SELECT
@@ -451,10 +930,12 @@ export default {
             ) AS not_ok_count,
             (SELECT uploaded_at FROM upload_history
              WHERE process_status = 'SUCCESS'
-             ORDER BY uploaded_at DESC LIMIT 1) AS last_upload_time,
+             ORDER BY uploaded_at DESC, id DESC
+             LIMIT 1) AS last_upload_time,
             (SELECT filename FROM upload_history
              WHERE process_status = 'SUCCESS'
-             ORDER BY uploaded_at DESC LIMIT 1) AS last_filename
+             ORDER BY uploaded_at DESC, id DESC
+             LIMIT 1) AS last_filename
           FROM realtime_current rc
           JOIN master_merchants mm
             ON mm.tid = rc.tid
@@ -475,15 +956,29 @@ export default {
         });
       }
 
-      // Daftar NOT OK
-      if (path === "/api/monitoring/not-ok") {
-        const search = (url.searchParams.get("search") || "").trim();
+      // -----------------------------------------------
+      // NOT OK MONITORING
+      // -----------------------------------------------
+
+      if (
+        path === "/api/monitoring/not-ok" &&
+        method === "GET"
+      ) {
+        const search = (
+          url.searchParams.get("search") || ""
+        ).trim();
+
         const limit = Math.min(
-          Math.max(Number(url.searchParams.get("limit")) || 100, 1),
+          Math.max(
+            Number(url.searchParams.get("limit")) || 100,
+            1
+          ),
           500
         );
+
         const offset = Math.max(
-          Number(url.searchParams.get("offset")) || 0, 0
+          Number(url.searchParams.get("offset")) || 0,
+          0
         );
 
         const result = await queryDatabase(
@@ -519,11 +1014,14 @@ export default {
         });
       }
 
+      // -----------------------------------------------
+      // UNKNOWN ROUTE
+      // -----------------------------------------------
+
       return json({
-        success: true,
-        app: "Monitoring Standby API",
-        message: "Worker aktif"
-      });
+        success: false,
+        message: "Endpoint tidak ditemukan."
+      }, 404);
 
     } catch (error) {
       console.error("API error:", error.message);
