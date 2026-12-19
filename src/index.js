@@ -1363,7 +1363,24 @@ export default {
 // -----------------------------------------------
       // NATARU JOB MONITORING
       // -----------------------------------------------
+// MANUAL SYNC NATARU (ADMIN ONLY)
+if (
+  url.pathname === "/api/admin/nataru-sync" &&
+  request.method === "POST"
+) {
+  const session = await validateAdminSession(request, env);
 
+  if (!session) {
+    return json({
+      success: false,
+      error: "Sinkronisasi ditolak. Sesi admin tidak valid atau sudah kedaluwarsa."
+    }, 401);
+  }
+
+  const result = await syncNataru(env);
+
+  return json(result, result.success ? 200 : 502);
+}
       if (
         path === "/api/monitoring/nataru" &&
         method === "GET"
