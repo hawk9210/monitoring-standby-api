@@ -864,39 +864,97 @@ function readNataruExcel(buffer) {
     raw: true
   });
 
+  // Alias nama header JMS ke nama kolom internal
+  const headerAliases = {
+    JOBID: [
+      "JOBID",
+      "JOBIDUNIQUEID",
+      "UNIQUEID",
+      "JOBNUMBER"
+    ],
+    TID: [
+      "TID",
+      "TERMINALID"
+    ],
+    TIMESTAMP: [
+      "TIMESTAMP",
+      "JOBTIMESTAMP",
+      "CREATEDDATE",
+      "CREATEDAT"
+    ],
+    KATEGORI: [
+      "KATEGORI",
+      "CATEGORY"
+    ],
+    PRIORITY: [
+      "PRIORITY"
+    ],
+    JOBSTATUS: [
+      "JOBSTATUS",
+      "STATUSJOB"
+    ],
+    KAWASAN: [
+      "KAWASAN",
+      "AREA"
+    ],
+    WILAYAH: [
+      "WILAYAH",
+      "REGION"
+    ],
+    TOGROUP: [
+      "TOGROUP",
+      "GROUP",
+      "TECHNICIANGROUP"
+    ],
+    SLAHOURS: [
+      "SLAHOURS",
+      "SLA",
+      "SLAHOUR"
+    ],
+    ISOVERDUE: [
+      "ISOVERDUE",
+      "OVERDUE"
+    ]
+  };
+
+  const required = Object.keys(headerAliases);
+
   let headerIndex = -1;
   let columns = {};
 
+  // Cari baris header pada 30 baris pertama
   for (let i = 0; i < Math.min(rows.length, 30); i++) {
-    const headers = rows[i].map(normalize);
+    const headers = rows[i].map(value => normalize(value ?? ""));
 
-    const required = [
-      "JOBID",
-      "TID",
-      "TIMESTAMP",
-      "KATEGORI",
-      "PRIORITY",
-      "JOBSTATUS",
-      "KAWASAN",
-      "WILAYAH",
-      "TOGROUP",
-      "SLAHOURS",
-      "ISOVERDUE"
-    ];
+    const mappedColumns = {};
 
-    if (required.every(name => headers.includes(name))) {
-      headerIndex = i;
+    for (const field of required) {
+      const aliases = headerAliases[field];
 
-      for (const name of required) {
-        columns[name] = headers.indexOf(name);
+      const index = headers.findIndex(header =>
+        aliases.includes(header)
+      );
+
+      if (index >= 0) {
+        mappedColumns[field] = index;
       }
+    }
 
+    if (required.every(field =>
+      mappedColumns[field] !== undefined
+    )) {
+      headerIndex = i;
+      columns = mappedColumns;
       break;
     }
   }
 
   if (headerIndex < 0) {
-    throw new Error("Struktur kolom Excel Nataru tidak sesuai.");
+    throw new Error(
+      "Struktur kolom Excel Nataru tidak sesuai. " +
+      "Header wajib yang belum ditemukan: " +
+      required.join(", ")
+    );
   }
 
   const records = [];
@@ -915,11 +973,16 @@ function readNataruExcel(buffer) {
 
     totalRows++;
 
-    const jobId = String(row[columns.JOBID] ?? "").trim();
+    const jobId = String(
+      row[columns.JOBID] ?? ""
+    ).trim();
+
     const tid = normalizeTID(row[columns.TID]);
 
     if (!jobId || !tid) {
-      throw new Error(`JOB_ID atau TID kosong pada baris ${i + 1}.`);
+      throw new Error(
+        `JOB_ID atau TID kosong pada baris ${i + 1}.`
+      );
     }
 
     const timestamp = parseNataruTimestamp(
@@ -927,36 +990,53 @@ function readNataruExcel(buffer) {
     );
 
     const priorityValue = row[columns.PRIORITY];
-    const priority = priorityValue === null ||
-      priorityValue === ""
-      ? null
-      : Number(priorityValue);
+
+    const priority =
+      priorityValue === null || priorityValue === ""
+        ? null
+        : Number(priorityValue);
 
     if (
       priority !== null &&
       ![1, 2, 3].includes(priority)
     ) {
-      throw new Error(`PRIORITY tidak valid pada baris ${i + 1}.`);
+      throw new Error(
+        `PRIORITY tidak valid pada baris ${i + 1}.`
+      );
     }
 
     const slaHours = Number(row[columns.SLAHOURS]);
 
     if (!Number.isFinite(slaHours) || slaHours < 0) {
-      throw new Error(`SLA_HOURS tidak valid pada baris ${i + 1}.`);
+      throw new Error(
+        `SLA_HOURS tidak valid pada baris ${i + 1}.`
+      );
     }
 
     const record = {
       jobId,
       tid,
       timestamp,
-      kategori: String(row[columns.KATEGORI] ?? "").trim(),
+      kategori: String(
+        row[columns.KATEGORI] ?? ""
+      ).trim(),
       priority,
-      jobStatus: String(row[columns.JOBSTATUS] ?? "").trim(),
-      kawasan: String(row[columns.KAWASAN] ?? "").trim(),
-      wilayah: String(row[columns.WILAYAH] ?? "").trim(),
-      toGroup: String(row[columns.TOGROUP] ?? "").trim(),
+      jobStatus: String(
+        row[columns.JOBSTATUS] ?? ""
+      ).trim(),
+      kawasan: String(
+        row[columns.KAWASAN] ?? ""
+      ).trim(),
+      wilayah: String(
+        row[columns.WILAYAH] ?? ""
+      ).trim(),
+      toGroup: String(
+        row[columns.TOGROUP] ?? ""
+      ).trim(),
       slaHours,
-      isOverdue: String(row[columns.ISOVERDUE] ?? "").trim().toUpperCase(),
+      isOverdue: String(
+        row[columns.ISOVERDUE] ?? ""
+      ).trim().toUpperCase(),
       rowNumber: i + 1
     };
 
@@ -975,7 +1055,9 @@ function readNataruExcel(buffer) {
   }
 
   if (totalRows === 0) {
-    throw new Error("Laporan Nataru kosong. Data lama tidak akan dihapus.");
+    throw new Error(
+      "Laporan Nataru kosong. Data lama tidak akan dihapus."
+    );
   }
 
   return {
