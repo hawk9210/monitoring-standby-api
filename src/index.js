@@ -750,7 +750,405 @@ async function processUpload(request, env) {
     }
   }
 }
+// =====================================================
+// AUTOMATIC NATARU SYNC
+// =====================================================
 
+const NATARU_SOURCE_URL = "https://jms.my.id/report/nataru/";
+
+function parseNataruTimestamp(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return value;
+  }
+
+  // Format sumber: YYYY-MM-DD HH:mm:ss (WIB)
+  const match = String(value ?? "").trim().match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
+  );
+
+  if (!match) {
+    throw new Error(`Format TIMESTAMP Nataru tidak valid: ${value}`);
+  }
+
+  const [, y, mo, d, h, mi, s] = match;
+  const year = Number(y);
+  const month = Number(mo);
+  const day = Number(d);
+  const hour = Number(h);
+  const minute = Number(mi);
+  const second = Number(s);
+
+  if (
+    month < 1 || month > 12 ||
+    day < 1 || day > 31 ||
+    hour > 23 || minute > 59 || second > 59
+  ) {
+    throw new Error(`TIMESTAMP Nataru tidak valid: ${value}`);
+  }
+
+  // WIB = UTC+7. PostgreSQL menyimpan waktu sebagai UTC.
+  const date = new Date(Date.UTC(
+    year, month - 1, day, hour - 7, minute, second
+  ));
+
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    throw new Error(`Tanggal Nataru tidak valid: ${value}`);
+  }
+
+  return date;
+}
+
+async function findLatestNataruFile() {
+  const response = await fetch(NATARU_SOURCE_URL, {
+    headers: {
+      "User-Agent": "Monitoring-Standby/1.0"
+    }
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Gagal membaca folder Nataru. HTTP ${response.status}`
+    );
+  }
+
+  const html = await response.text();
+
+  const regex =
+    /href=["']([^"']*REPORT_NATARU_(\d{8})_(\d{6})\.xlsx)["']/gi;
+
+  const files = [];
+  let match;
+
+  while ((match = regex.exec(html)) !== null) {
+    const filename = match[1].split("/").pop();
+
+    files.push({
+      filename,
+      timestamp: `${match[2]}_${match[3]}`,
+      url: new URL(match[1], NATARU_SOURCE_URL).href
+    });
+  }
+
+  if (files.length === 0) {
+    throw new Error(
+      "Tidak menemukan file REPORT_NATARU di folder JMS."
+    );
+  }
+
+  files.sort((a, b) =>
+    b.timestamp.localeCompare(a.timestamp)
+  );
+
+  return files[0];
+}
+
+function readNataruExcel(buffer) {
+  const workbook = XLSX.read(buffer, {
+    type: "array",
+    cellDates: false
+  });
+
+  if (!workbook.SheetNames.length) {
+    throw new Error("Sheet laporan Nataru tidak ditemukan.");
+  }
+
+  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+
+  const rows = XLSX.utils.sheet_to_json(sheet, {
+    header: 1,
+    defval: null,
+    raw: true
+  });
+
+  let headerIndex = -1;
+  let columns = {};
+
+  for (let i = 0; i < Math.min(rows.length, 30); i++) {
+    const headers = rows[i].map(normalize);
+
+    const required = [
+      "JOBID",
+      "TID",
+      "TIMESTAMP",
+      "KATEGORI",
+      "PRIORITY",
+      "JOBSTATUS",
+      "KAWASAN",
+      "WILAYAH",
+      "TOGROUP",
+      "SLAHOURS",
+      "ISOVERDUE"
+    ];
+
+    if (required.every(name => headers.includes(name))) {
+      headerIndex = i;
+
+      for (const name of required) {
+        columns[name] = headers.indexOf(name);
+      }
+
+      break;
+    }
+  }
+
+  if (headerIndex < 0) {
+    throw new Error("Struktur kolom Excel Nataru tidak sesuai.");
+  }
+
+  const records = [];
+  const latestByJob = new Map();
+
+  let totalRows = 0;
+
+  for (let i = headerIndex + 1; i < rows.length; i++) {
+    const row = rows[i];
+
+    if (!row || row.every(v =>
+      v === null || v === undefined || v === ""
+    )) {
+      continue;
+    }
+
+    totalRows++;
+
+    const jobId = String(row[columns.JOBID] ?? "").trim();
+    const tid = normalizeTID(row[columns.TID]);
+
+    if (!jobId || !tid) {
+      throw new Error(`JOB_ID atau TID kosong pada baris ${i + 1}.`);
+    }
+
+    const timestamp = parseNataruTimestamp(
+      row[columns.TIMESTAMP]
+    );
+
+    const priorityValue = row[columns.PRIORITY];
+    const priority = priorityValue === null ||
+      priorityValue === ""
+      ? null
+      : Number(priorityValue);
+
+    if (
+      priority !== null &&
+      ![1, 2, 3].includes(priority)
+    ) {
+      throw new Error(`PRIORITY tidak valid pada baris ${i + 1}.`);
+    }
+
+    const slaHours = Number(row[columns.SLAHOURS]);
+
+    if (!Number.isFinite(slaHours) || slaHours < 0) {
+      throw new Error(`SLA_HOURS tidak valid pada baris ${i + 1}.`);
+    }
+
+    const record = {
+      jobId,
+      tid,
+      timestamp,
+      kategori: String(row[columns.KATEGORI] ?? "").trim(),
+      priority,
+      jobStatus: String(row[columns.JOBSTATUS] ?? "").trim(),
+      kawasan: String(row[columns.KAWASAN] ?? "").trim(),
+      wilayah: String(row[columns.WILAYAH] ?? "").trim(),
+      toGroup: String(row[columns.TOGROUP] ?? "").trim(),
+      slaHours,
+      isOverdue: String(row[columns.ISOVERDUE] ?? "").trim().toUpperCase(),
+      rowNumber: i + 1
+    };
+
+    const previous = latestByJob.get(jobId);
+
+    if (
+      !previous ||
+      timestamp.getTime() > previous.timestamp.getTime() ||
+      (
+        timestamp.getTime() === previous.timestamp.getTime() &&
+        record.rowNumber > previous.rowNumber
+      )
+    ) {
+      latestByJob.set(jobId, record);
+    }
+  }
+
+  if (totalRows === 0) {
+    throw new Error("Laporan Nataru kosong. Data lama tidak akan dihapus.");
+  }
+
+  return {
+    totalRows,
+    records: Array.from(latestByJob.values())
+  };
+}
+
+async function syncNataru(env) {
+  let historyId = null;
+  let client = null;
+  let transactionStarted = false;
+
+  try {
+    const latestFile = await findLatestNataruFile();
+
+    const previous = await queryDatabase(
+      env,
+      `SELECT filename
+       FROM nataru_sync_history
+       WHERE process_status = 'SUCCESS'
+       ORDER BY synced_at DESC, id DESC
+       LIMIT 1`
+    );
+
+    // Jangan memproses file yang sama berulang kali.
+    if (previous.rows[0]?.filename === latestFile.filename) {
+      return {
+        success: true,
+        skipped: true,
+        message: "Laporan Nataru belum berubah.",
+        filename: latestFile.filename
+      };
+    }
+
+    const download = await fetch(latestFile.url);
+
+    if (!download.ok) {
+      throw new Error(
+        `Gagal mengunduh Excel. HTTP ${download.status}`
+      );
+    }
+
+    const buffer = await download.arrayBuffer();
+
+    const parsed = readNataruExcel(buffer);
+
+    const history = await queryDatabase(
+      env,
+      `INSERT INTO nataru_sync_history
+        (filename, process_status, total_rows)
+       VALUES ($1, 'PROCESSING', $2)
+       RETURNING id`,
+      [latestFile.filename, parsed.totalRows]
+    );
+
+    historyId = history.rows[0].id;
+
+    client = new Client({
+      connectionString: env.HYPERDRIVE.connectionString
+    });
+
+    await client.connect();
+
+    const masterResult = await client.query(
+      `SELECT tid
+       FROM master_merchants
+       WHERE is_active = true`
+    );
+
+    const masterTids = new Set(
+      masterResult.rows.map(row => normalizeTID(row.tid))
+    );
+
+    const matched = parsed.records.filter(
+      row => masterTids.has(row.tid)
+    );
+
+    const ignoredRows = parsed.records.length - matched.length;
+
+    // Hitung SLA deadline dari timestamp sumber + SLA_HOURS.
+    for (const row of matched) {
+      row.slaDueAt = new Date(
+        row.timestamp.getTime() + row.slaHours * 60 * 60 * 1000
+      );
+    }
+
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    // Snapshot: data lama diganti hanya setelah Excel valid.
+    await client.query("DELETE FROM nataru_jobs_current");
+
+    for (const row of matched) {
+      await client.query(
+        `INSERT INTO nataru_jobs_current (
+          job_id, tid, timestamp_source, kategori, priority,
+          job_status, kawasan, wilayah, to_group, sla_hours,
+          is_overdue_source, sla_due_at, source_filename, synced_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9, $10,
+          $11, $12, $13, NOW()
+        )`,
+        [
+          row.jobId,
+          row.tid,
+          row.timestamp,
+          row.kategori,
+          row.priority,
+          row.jobStatus,
+          row.kawasan,
+          row.wilayah,
+          row.toGroup,
+          row.slaHours,
+          row.isOverdue,
+          row.slaDueAt,
+          latestFile.filename
+        ]
+      );
+    }
+
+    await client.query(
+      `UPDATE nataru_sync_history
+       SET process_status = 'SUCCESS',
+           matched_jobs = $1,
+           ignored_rows = $2,
+           synced_at = NOW()
+       WHERE id = $3`,
+      [matched.length, ignoredRows, historyId]
+    );
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return {
+      success: true,
+      filename: latestFile.filename,
+      total_rows: parsed.totalRows,
+      matched_jobs: matched.length,
+      ignored_rows: ignoredRows
+    };
+
+  } catch (error) {
+    if (client && transactionStarted) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+
+    if (historyId !== null) {
+      await queryDatabase(
+        env,
+        `UPDATE nataru_sync_history
+         SET process_status = 'FAILED',
+             error_message = $1,
+             synced_at = NOW()
+         WHERE id = $2`,
+        [String(error.message).slice(0, 2000), historyId]
+      ).catch(() => {});
+    }
+
+    console.error("Nataru sync error:", error.message);
+
+    return {
+      success: false,
+      error: error.message
+    };
+
+  } finally {
+    if (client) {
+      await client.end().catch(() => {});
+    }
+  }
+}
 // =====================================================
 // UPLOAD HISTORY
 // =====================================================
@@ -830,6 +1228,13 @@ async function getUploadHistory(request, env, url) {
 // =====================================================
 
 export default {
+   async scheduled(controller, env, ctx) {
+    ctx.waitUntil(
+      syncNataru(env).then(result => {
+        console.log("Nataru scheduled sync:", result);
+      })
+    );
+  },
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -955,7 +1360,55 @@ export default {
           }
         });
       }
+// -----------------------------------------------
+      // NATARU JOB MONITORING
+      // -----------------------------------------------
 
+      if (
+        path === "/api/monitoring/nataru" &&
+        method === "GET"
+      ) {
+        const search = (
+          url.searchParams.get("search") || ""
+        ).trim();
+
+        const result = await queryDatabase(
+          env,
+          `SELECT
+             nj.job_id,
+             nj.tid,
+             nj.timestamp_source,
+             nj.kategori,
+             nj.priority,
+             nj.job_status,
+             nj.kawasan,
+             nj.wilayah,
+             nj.to_group,
+             nj.sla_hours,
+             nj.is_overdue_source,
+             nj.sla_due_at,
+             nj.source_filename,
+             mm.merchant_name,
+             mm.address
+           FROM nataru_jobs_current nj
+           JOIN master_merchants mm
+             ON mm.tid = nj.tid
+            AND mm.is_active = true
+           WHERE
+             $1 = ''
+             OR nj.job_id ILIKE '%' || $1 || '%'
+             OR nj.tid ILIKE '%' || $1 || '%'
+             OR mm.merchant_name ILIKE '%' || $1 || '%'
+           ORDER BY nj.sla_due_at ASC, nj.job_id ASC`,
+          [search]
+        );
+
+        return json({
+          success: true,
+          count: result.rowCount,
+          data: result.rows
+        });
+      }
       // -----------------------------------------------
       // NOT OK MONITORING
       // -----------------------------------------------
