@@ -1487,50 +1487,71 @@ if (
   return json(result, result.success ? 200 : 502);
 }
       if (
-        path === "/api/monitoring/nataru" &&
-        method === "GET"
-      ) {
-        const search = (
-          url.searchParams.get("search") || ""
-        ).trim();
+  path === "/api/monitoring/nataru" &&
+  method === "GET"
+) {
+  const search = (
+    url.searchParams.get("search") || ""
+  ).trim();
 
-        const result = await queryDatabase(
-          env,
-          `SELECT
-             nj.job_id,
-             nj.tid,
-             nj.timestamp_source,
-             nj.kategori,
-             nj.priority,
-             nj.job_status,
-             nj.kawasan,
-             nj.wilayah,
-             nj.to_group,
-             nj.sla_hours,
-             nj.is_overdue_source,
-             nj.sla_due_at,
-             nj.source_filename,
-             mm.merchant_name,
-             mm.address
-           FROM nataru_jobs_current nj
-           JOIN master_merchants mm
-             ON mm.tid = nj.tid
-            AND mm.is_active = true
-           WHERE
-             $1 = ''
-             OR nj.job_id ILIKE '%' || $1 || '%'
-             OR nj.tid ILIKE '%' || $1 || '%'
-             OR mm.merchant_name ILIKE '%' || $1 || '%'
-           ORDER BY nj.sla_due_at ASC, nj.job_id ASC`,
-          [search]
-        );
+  // Ambil daftar JOB Nataru yang cocok dengan master merchant
+  const result = await queryDatabase(
+    env,
+    `SELECT
+       nj.job_id,
+       nj.tid,
+       nj.timestamp_source,
+       nj.kategori,
+       nj.priority,
+       nj.job_status,
+       nj.kawasan,
+       nj.wilayah,
+       nj.to_group,
+       nj.sla_hours,
+       nj.is_overdue_source,
+       nj.sla_due_at,
+       nj.source_filename,
+       nj.synced_at,
+       mm.merchant_name,
+       mm.address
+     FROM nataru_jobs_current nj
+     JOIN master_merchants mm
+       ON mm.tid = nj.tid
+      AND mm.is_active = true
+     WHERE
+       $1 = ''
+       OR nj.job_id ILIKE '%' || $1 || '%'
+       OR nj.tid ILIKE '%' || $1 || '%'
+       OR mm.merchant_name ILIKE '%' || $1 || '%'
+     ORDER BY nj.sla_due_at ASC, nj.job_id ASC`,
+    [search]
+  );
 
-        return json({
-          success: true,
-          count: result.rowCount,
-          data: result.rows
-        });
-      }
+  // Ambil sinkronisasi terakhir yang berhasil,
+  // termasuk jika tidak ada JOB yang cocok dengan master.
+  const syncResult = await queryDatabase(
+    env,
+    `SELECT
+       filename,
+       synced_at,
+       total_rows,
+       matched_jobs,
+       ignored_rows
+     FROM nataru_sync_history
+     WHERE process_status = 'SUCCESS'
+     ORDER BY synced_at DESC
+     LIMIT 1`
+  );
+
+  const lastSync = syncResult.rows[0] || null;
+
+  return json({
+    success: true,
+    count: result.rowCount,
+    data: result.rows,
+    lastSync
+  });
+}
       // -----------------------------------------------
       // NOT OK MONITORING
       // -----------------------------------------------
