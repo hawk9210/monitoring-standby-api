@@ -1078,7 +1078,7 @@ async function syncNataru(env) {
       env,
       `SELECT filename
        FROM nataru_sync_history
-       WHERE process_status = 'SUCCESS'
+       WHERE process_status IN ('SUCCESS', 'NO_MATCH')
        ORDER BY synced_at DESC, id DESC
        LIMIT 1`
     );
@@ -1137,6 +1137,29 @@ async function syncNataru(env) {
     );
 
     const ignoredRows = parsed.records.length - matched.length;
+    // Jika tidak ada JOB yang cocok, pertahankan snapshot sebelumnya.
+if (matched.length === 0) {
+  await queryDatabase(
+    env,
+    `UPDATE nataru_sync_history
+     SET process_status = 'NO_MATCH',
+         matched_jobs = 0,
+         ignored_rows = $1,
+         synced_at = NOW()
+     WHERE id = $2`,
+    [ignoredRows, historyId]
+  );
+
+  return {
+    success: true,
+    no_match: true,
+    message: "Tidak ada JOB yang cocok dengan master merchant. Data aktif sebelumnya dipertahankan.",
+    filename: latestFile.filename,
+    total_rows: parsed.totalRows,
+    matched_jobs: 0,
+    ignored_rows: ignoredRows
+  };
+}
 
     // Hitung SLA deadline dari timestamp sumber + SLA_HOURS.
     for (const row of matched) {
