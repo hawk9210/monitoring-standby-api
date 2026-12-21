@@ -1581,6 +1581,279 @@ async function updateTechnicianStatus(request, env, id) {
     data: result.rows[0]
   });
 }
+
+// =============================================
+// TECHNICIAN AUTHENTICATION
+// =============================================
+
+async function verifyTechnicianPassword(password, storedHash) {
+  try {
+    const parts = storedHash.split("$");
+
+    if (parts.length !== 4 || parts[0] !== "pbkdf2") {
+      return false;
+    }
+
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const expectedHex = parts[3];
+
+    if (
+      !Number.isInteger(iterations) ||
+      iterations < 1 ||
+      iterations > 100000
+    ) {
+      return false;
+    }
+
+    const hexToBytes = (hex) =>
+      new Uint8Array(
+        hex.match(/.{1,2}/g).map((byte) => parseInt(byte, 16))
+      );
+
+    const encoder = new TextEncoder();
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(password),
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        salt: hexToBytes(saltHex),
+        iterations,
+        hash: "SHA-256"
+      },
+      key,
+      256
+    );
+
+    const actual = Array.from(new Uint8Array(bits))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    return actual === expectedHex;
+  } catch {
+    return false;
+  }
+}
+
+async function technicianTokenHash(token) {
+  const data = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function technicianLogin(request, env) {
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({
+      success: false,
+      error: "Format JSON tidak valid."
+    }, 400);
+  }
+
+  const phone = String(body.phone || "").trim();
+  const password = String(body.password || "");
+  const pin = String(body.pin || "").trim();
+  const deviceName = String(body.device_name || "Perangkat Teknisi").trim();
+
+  if (!phone || !password || !pin) {
+    return json({
+      success: false,
+      error: "Nomor HP, password, dan PIN wajib diisi."
+    }, 400);
+  }
+
+  if (!/^08\d{8,13}$/.test(phone)) {
+    return json({
+      success: false,
+      error: "Format nomor HP tidak valid."
+    }, 400);
+  }
+
+  if (!/^\d{4}$/.test(pin)) {
+    return json({
+      success: false,
+      error: "PIN harus terdiri dari 4 digit."
+    }, 400);
+  }
+
+  const result = await queryDatabase(
+    env,
+    `SELECT
+       id,
+       employee_id,
+       full_name,
+       phone,
+       password_hash,
+       must_change_password,
+       is_active
+     FROM technicians
+     WHERE phone = $1
+     LIMIT 1`,
+    [phone]
+  );
+
+  if (result.rowCount === 0) {
+    return json({
+      success: false,
+      error: "Nomor HP atau password salah."
+    }, 401);
+  }
+
+  const technician = result.rows[0];
+
+  if (!technician.is_active) {
+    return json({
+      success: false,
+      error: "Akun teknisi tidak aktif."
+    }, 403);
+  }
+
+  const passwordValid = await verifyTechnicianPassword(
+    password,
+    technician.password_hash
+  );
+
+  if (!passwordValid || pin !== phone.slice(-4)) {
+    return json({
+      success: false,
+      error: "Nomor HP, password, atau PIN salah."
+    }, 401);
+  }
+
+  const randomBytes = crypto.getRandomValues(new Uint8Array(32));
+
+  const token = Array.from(randomBytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  const tokenHash = await technicianTokenHash(token);
+
+  const session = await queryDatabase(
+    env,
+    `INSERT INTO technician_sessions (
+       technician_id,
+       token_hash,
+       device_name,
+       expires_at
+     )
+     VALUES ($1, $2, $3, NOW() + INTERVAL '8 hours')
+     RETURNING id, expires_at`,
+    [
+      technician.id,
+      tokenHash,
+      deviceName.slice(0, 150)
+    ]
+  );
+
+  return json({
+    success: true,
+    message: "Login teknisi berhasil.",
+    token,
+    expires_at: session.rows[0].expires_at,
+    must_change_password: technician.must_change_password,
+    technician: {
+      id: technician.id,
+      employee_id: technician.employee_id,
+      full_name: technician.full_name,
+      phone: technician.phone
+    }
+  });
+}
+
+// GANTI PASSWORD TEKNISI
+async function changeTechnicianPassword(request, env) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const token = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+
+  if (!token) {
+    return json({
+      success: false,
+      error: "Token teknisi tidak ditemukan."
+    }, 401);
+  }
+
+  const tokenHash = await technicianTokenHash(token);
+
+  const sessionResult = await queryDatabase(
+    env,
+    `SELECT
+       s.id AS session_id,
+       t.id AS technician_id,
+       t.must_change_password,
+       t.is_active
+     FROM technician_sessions s
+     JOIN technicians t ON t.id = s.technician_id
+     WHERE s.token_hash = $1
+       AND s.revoked_at IS NULL
+       AND s.expires_at > NOW()
+     LIMIT 1`,
+    [tokenHash]
+  );
+
+  if (
+    sessionResult.rowCount === 0 ||
+    !sessionResult.rows[0].is_active
+  ) {
+    return json({
+      success: false,
+      error: "Sesi teknisi tidak valid atau sudah kedaluwarsa."
+    }, 401);
+  }
+
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({
+      success: false,
+      error: "Format JSON tidak valid."
+    }, 400);
+  }
+
+  const newPassword = String(body.new_password || "");
+
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    return json({
+      success: false,
+      error: "Password baru harus terdiri dari 8 sampai 128 karakter."
+    }, 400);
+  }
+
+  const newHash = await hashTechnicianPassword(newPassword);
+  const technicianId = sessionResult.rows[0].technician_id;
+
+  await queryDatabase(
+    env,
+    `UPDATE technicians
+     SET password_hash = $1,
+         must_change_password = FALSE,
+         updated_at = NOW()
+     WHERE id = $2`,
+    [newHash, technicianId]
+  );
+
+  return json({
+    success: true,
+    message: "Password berhasil diperbarui."
+  });
+}
+
 export default {
    async scheduled(controller, env, ctx) {
     ctx.waitUntil(
@@ -1593,6 +1866,24 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
+
+    // -----------------------------------------------
+    // TECHNICIAN LOGIN
+    // -----------------------------------------------
+
+    if (
+      path === "/api/technician/login" &&
+      method === "POST"
+    ) {
+      return await technicianLogin(request, env);
+    }
+
+    if (
+      path === "/api/technician/change-password" &&
+      method === "POST"
+    ) {
+      return await changeTechnicianPassword(request, env);
+    }
 
     if (method === "OPTIONS") {
       return new Response(null, {
