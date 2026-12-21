@@ -1568,7 +1568,6 @@ const checkResult = await queryDatabase(
 
 const lastCheckedAt =
   checkResult.rows[0]?.last_checked_at || null;
-
   return json({
   success: true,
   count: result.rowCount,
