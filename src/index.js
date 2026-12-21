@@ -1545,28 +1545,37 @@ if (
   // Ambil sinkronisasi terakhir yang berhasil,
   // termasuk jika tidak ada JOB yang cocok dengan master.
   const syncResult = await queryDatabase(
-    env,
-    `SELECT
-       filename,
-       synced_at,
-       total_rows,
-       matched_jobs,
-       ignored_rows
-     FROM nataru_sync_history
-     WHERE process_status = 'SUCCESS'
-     ORDER BY synced_at DESC
-     LIMIT 1`
-  );
+  env,
+  `SELECT
+     filename,
+     synced_at,
+     total_rows,
+     matched_jobs,
+     ignored_rows
+   FROM nataru_sync_history
+   WHERE process_status = 'SUCCESS'
+   ORDER BY synced_at DESC, id DESC
+   LIMIT 1`
+);
 
-  const lastSync = syncResult.rows[0] || null;
+const lastSync = syncResult.rows[0] || null;
+
+const checkResult = await queryDatabase(
+  env,
+  `SELECT MAX(last_checked_at) AS last_checked_at
+   FROM nataru_sync_history`
+);
+
+const lastCheckedAt =
+  checkResult.rows[0]?.last_checked_at || null;
 
   return json({
-    success: true,
-    count: result.rowCount,
-    data: result.rows,
-    lastSync
-  });
-}
+  success: true,
+  count: result.rowCount,
+  data: result.rows,
+  lastSync,
+  lastCheckedAt
+});
       // -----------------------------------------------
       // NOT OK MONITORING
       // -----------------------------------------------
