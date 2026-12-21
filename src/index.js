@@ -1083,15 +1083,30 @@ async function syncNataru(env) {
        LIMIT 1`
     );
 
-    // Jangan memproses file yang sama berulang kali.
-    if (previous.rows[0]?.filename === latestFile.filename) {
-      return {
-        success: true,
-        skipped: true,
-        message: "Laporan Nataru belum berubah.",
-        filename: latestFile.filename
-      };
-    }
+    // Catat waktu pemeriksaan meskipun file tidak berubah.
+if (previous.rows[0]?.filename === latestFile.filename) {
+  await queryDatabase(
+    env,
+    `UPDATE nataru_sync_history
+     SET last_checked_at = NOW()
+     WHERE id = (
+       SELECT id
+       FROM nataru_sync_history
+       WHERE filename = $1
+         AND process_status IN ('SUCCESS', 'NO_MATCH')
+       ORDER BY synced_at DESC, id DESC
+       LIMIT 1
+     )`,
+    [latestFile.filename]
+  );
+
+  return {
+    success: true,
+    skipped: true,
+    message: "Laporan Nataru belum berubah.",
+    filename: latestFile.filename
+  };
+}
 
     const download = await fetch(latestFile.url);
 
@@ -1107,10 +1122,10 @@ async function syncNataru(env) {
 
     const history = await queryDatabase(
       env,
-      `INSERT INTO nataru_sync_history
-        (filename, process_status, total_rows)
-       VALUES ($1, 'PROCESSING', $2)
-       RETURNING id`,
+     `INSERT INTO nataru_sync_history
+  (filename, process_status, total_rows, last_checked_at)
+ VALUES ($1, 'PROCESSING', $2, NOW())
+ RETURNING id`,
       [latestFile.filename, parsed.totalRows]
     );
 
