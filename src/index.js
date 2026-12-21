@@ -1666,12 +1666,14 @@ async function technicianLogin(request, env) {
   const phone = String(body.phone || "").trim();
   const password = String(body.password || "");
   const pin = String(body.pin || "").trim();
-  const deviceName = String(body.device_name || "Perangkat Teknisi").trim();
+  const deviceName = String(
+    body.device_name || "Perangkat Teknisi"
+  ).trim();
 
-  if (!phone || !password || !pin) {
+  if (!phone || !password) {
     return json({
       success: false,
-      error: "Nomor HP, password, dan PIN wajib diisi."
+      error: "Nomor HP dan password wajib diisi."
     }, 400);
   }
 
@@ -1682,11 +1684,22 @@ async function technicianLogin(request, env) {
     }, 400);
   }
 
-  if (!/^\d{4}$/.test(pin)) {
+  // BATAS 5 PERCOBAAN GAGAL DALAM 15 MENIT
+  const attempts = await queryDatabase(
+    env,
+    `SELECT COUNT(*) AS total
+     FROM technician_login_attempts
+     WHERE phone = $1
+       AND is_success = FALSE
+       AND attempted_at > NOW() - INTERVAL '15 minutes'`,
+    [phone]
+  );
+
+  if (Number(attempts.rows[0].total) >= 5) {
     return json({
       success: false,
-      error: "PIN harus terdiri dari 4 digit."
-    }, 400);
+      error: "Terlalu banyak percobaan login. Silakan coba lagi setelah 15 menit."
+    }, 429);
   }
 
   const result = await queryDatabase(
@@ -1705,35 +1718,61 @@ async function technicianLogin(request, env) {
     [phone]
   );
 
-  if (result.rowCount === 0) {
-    return json({
-      success: false,
-      error: "Nomor HP atau password salah."
-    }, 401);
+  const technician = result.rows[0] || null;
+
+  let passwordValid = false;
+
+  if (technician && technician.is_active) {
+    passwordValid = await verifyTechnicianPassword(
+      password,
+      technician.password_hash
+    );
   }
 
-  const technician = result.rows[0];
+  // PIN HANYA DIPERLUKAN PADA AKTIVASI PERTAMA
+  const pinValid = technician &&
+    !technician.must_change_password
+      ? true
+      : /^\d{4}$/.test(pin) && pin === phone.slice(-4);
 
-  if (!technician.is_active) {
-    return json({
-      success: false,
-      error: "Akun teknisi tidak aktif."
-    }, 403);
-  }
+  if (
+    !technician ||
+    !technician.is_active ||
+    !passwordValid ||
+    !pinValid
+  ) {
+    await queryDatabase(
+      env,
+      `INSERT INTO technician_login_attempts (
+         phone,
+         ip_address,
+         is_success
+       )
+       VALUES ($1, $2, FALSE)`,
+      [phone, getClientIP(request)]
+    );
 
-  const passwordValid = await verifyTechnicianPassword(
-    password,
-    technician.password_hash
-  );
-
-  if (!passwordValid || pin !== phone.slice(-4)) {
     return json({
       success: false,
       error: "Nomor HP, password, atau PIN salah."
     }, 401);
   }
 
-  const randomBytes = crypto.getRandomValues(new Uint8Array(32));
+  // CATAT LOGIN BERHASIL
+  await queryDatabase(
+    env,
+    `INSERT INTO technician_login_attempts (
+       phone,
+       ip_address,
+       is_success
+     )
+     VALUES ($1, $2, TRUE)`,
+    [phone, getClientIP(request)]
+  );
+
+  const randomBytes = crypto.getRandomValues(
+    new Uint8Array(32)
+  );
 
   const token = Array.from(randomBytes)
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -1772,7 +1811,6 @@ async function technicianLogin(request, env) {
     }
   });
 }
-
 // GANTI PASSWORD TEKNISI
 async function changeTechnicianPassword(request, env) {
   const authHeader = request.headers.get("Authorization") || "";
