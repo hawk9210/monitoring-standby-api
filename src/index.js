@@ -1854,6 +1854,109 @@ async function changeTechnicianPassword(request, env) {
   });
 }
 
+// =============================================
+// TECHNICIAN SESSION
+// =============================================
+
+async function getTechnicianSession(request, env) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const token = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+
+  if (!token) {
+    return null;
+  }
+
+  const tokenHash = await technicianTokenHash(token);
+
+  const result = await queryDatabase(
+    env,
+    `SELECT
+       s.id AS session_id,
+       s.expires_at,
+       s.device_name,
+       t.id AS technician_id,
+       t.employee_id,
+       t.full_name,
+       t.phone,
+       t.must_change_password,
+       t.is_active
+     FROM technician_sessions s
+     JOIN technicians t ON t.id = s.technician_id
+     WHERE s.token_hash = $1
+       AND s.revoked_at IS NULL
+       AND s.expires_at > NOW()
+       AND t.is_active = TRUE
+     LIMIT 1`,
+    [tokenHash]
+  );
+
+  return result.rows[0] || null;
+}
+
+// CEK SESI TEKNISI
+async function checkTechnicianSession(request, env) {
+  const session = await getTechnicianSession(request, env);
+
+  if (!session) {
+    return json({
+      success: false,
+      authenticated: false,
+      error: "Sesi teknisi tidak valid atau sudah berakhir."
+    }, 401);
+  }
+
+  return json({
+    success: true,
+    authenticated: true,
+    must_change_password: session.must_change_password,
+    expires_at: session.expires_at,
+    device_name: session.device_name,
+    technician: {
+      id: session.technician_id,
+      employee_id: session.employee_id,
+      full_name: session.full_name,
+      phone: session.phone
+    }
+  });
+}
+
+// LOGOUT SATU PERANGKAT
+async function technicianLogout(request, env) {
+  const session = await getTechnicianSession(request, env);
+
+  if (!session) {
+    return json({
+      success: false,
+      error: "Sesi teknisi tidak valid atau sudah berakhir."
+    }, 401);
+  }
+
+  await queryDatabase(
+    env,
+    `UPDATE technician_sessions
+     SET revoked_at = NOW()
+     WHERE id = $1
+       AND revoked_at IS NULL`,
+    [session.session_id]
+  );
+
+  await queryDatabase(
+    env,
+    `UPDATE technician_devices
+     SET is_active = FALSE,
+         updated_at = NOW()
+     WHERE session_id = $1`,
+    [session.session_id]
+  );
+
+  return json({
+    success: true,
+    message: "Logout berhasil. Sesi perangkat ini telah berakhir."
+  });
+}
+
 export default {
    async scheduled(controller, env, ctx) {
     ctx.waitUntil(
@@ -1883,6 +1986,20 @@ export default {
       method === "POST"
     ) {
       return await changeTechnicianPassword(request, env);
+    }
+
+    if (
+      path === "/api/technician/session" &&
+      method === "GET"
+    ) {
+      return await checkTechnicianSession(request, env);
+    }
+
+    if (
+      path === "/api/technician/logout" &&
+      method === "POST"
+    ) {
+      return await technicianLogout(request, env);
     }
 
     if (method === "OPTIONS") {
