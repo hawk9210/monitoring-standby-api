@@ -3957,41 +3957,6 @@ async function checkTechnicianSession(request, env) {
   });
 }
 
-// LOGOUT SATU PERANGKAT
-async function technicianLogout(request, env) {
-  const session = await getTechnicianSession(request, env);
-
-  if (!session) {
-    return json({
-      success: false,
-      error: "Sesi teknisi tidak valid atau sudah berakhir."
-    }, 401);
-  }
-
-  await queryDatabase(
-    env,
-    `UPDATE technician_sessions
-     SET revoked_at = NOW()
-     WHERE id = $1
-       AND revoked_at IS NULL`,
-    [session.session_id]
-  );
-
-  await queryDatabase(
-    env,
-    `UPDATE technician_devices
-     SET is_active = FALSE,
-         updated_at = NOW()
-     WHERE session_id = $1`,
-    [session.session_id]
-  );
-
-  return json({
-    success: true,
-    message: "Logout berhasil. Sesi perangkat ini telah berakhir."
-  });
-}
-
 export default {
    async scheduled(controller, env, ctx) {
     ctx.waitUntil(
