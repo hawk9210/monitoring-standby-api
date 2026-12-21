@@ -1346,7 +1346,241 @@ async function getUploadHistory(request, env, url) {
 // =====================================================
 // MAIN ROUTER
 // =====================================================
+async function hashTechnicianPassword(password) {
+  const encoder = new TextEncoder();
+  const salt = crypto.getRandomValues(new Uint8Array(16));
 
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+
+  const iterations = 310000;
+
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations,
+      hash: "SHA-256"
+    },
+    key,
+    256
+  );
+
+  const toHex = (bytes) =>
+    Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+  return `pbkdf2$${iterations}$${toHex(salt)}$${toHex(
+    new Uint8Array(bits)
+  )}`;
+}
+
+// MEMBUAT AKUN TEKNISI
+async function createTechnician(request, env) {
+  const admin = await validateAdminSession(request, env);
+
+  if (!admin) {
+    return json({
+      success: false,
+      error: "Sesi Admin tidak valid."
+    }, 401);
+  }
+
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({
+      success: false,
+      error: "Format JSON tidak valid."
+    }, 400);
+  }
+
+  const employeeId = String(body.employee_id || "").trim();
+  const fullName = String(body.full_name || "").trim();
+  const phone = String(body.phone || "").trim();
+
+  if (!employeeId || !fullName || !phone) {
+    return json({
+      success: false,
+      error: "ID karyawan, nama lengkap, dan nomor HP wajib diisi."
+    }, 400);
+  }
+
+  if (employeeId.length > 50 || fullName.length > 150 || phone.length > 20) {
+    return json({
+      success: false,
+      error: "Panjang data melebihi batas."
+    }, 400);
+  }
+
+  try {
+    const passwordHash = await hashTechnicianPassword(fullName);
+
+    const result = await queryDatabase(
+      env,
+      `INSERT INTO technicians (
+         employee_id,
+         full_name,
+         phone,
+         password_hash,
+         must_change_password,
+         is_active
+       )
+       VALUES ($1, $2, $3, $4, TRUE, TRUE)
+       RETURNING id, employee_id, full_name, phone, is_active, created_at`,
+      [employeeId, fullName, phone, passwordHash]
+    );
+
+    return json({
+      success: true,
+      message: "Akun teknisi berhasil dibuat.",
+      data: result.rows[0]
+    });
+
+  } catch (error) {
+    if (error.code === "23505") {
+      return json({
+        success: false,
+        error: "ID karyawan atau nomor HP sudah terdaftar."
+      }, 409);
+    }
+
+    throw error;
+  }
+}
+
+// DAFTAR AKUN TEKNISI
+async function getTechnicians(request, env) {
+  const admin = await validateAdminSession(request, env);
+
+  if (!admin) {
+    return json({
+      success: false,
+      error: "Sesi Admin tidak valid."
+    }, 401);
+  }
+
+  const result = await queryDatabase(
+    env,
+    `SELECT
+       t.id,
+       t.employee_id,
+       t.full_name,
+       t.phone,
+       t.must_change_password,
+       t.is_active,
+       t.created_at,
+       (
+         SELECT COUNT(*)
+         FROM technician_sessions s
+         WHERE s.technician_id = t.id
+           AND s.revoked_at IS NULL
+           AND s.expires_at > NOW()
+       ) AS active_sessions
+     FROM technicians t
+     ORDER BY t.full_name ASC`
+  );
+
+  return json({
+    success: true,
+    count: result.rowCount,
+    data: result.rows
+  });
+}
+
+// AKTIFKAN / NONAKTIFKAN AKUN TEKNISI
+async function updateTechnicianStatus(request, env, id) {
+  const admin = await validateAdminSession(request, env);
+
+  if (!admin) {
+    return json({
+      success: false,
+      error: "Sesi Admin tidak valid."
+    }, 401);
+  }
+
+  const technicianId = Number(id);
+
+  if (!Number.isSafeInteger(technicianId) || technicianId <= 0) {
+    return json({
+      success: false,
+      error: "ID teknisi tidak valid."
+    }, 400);
+  }
+
+  let body;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({
+      success: false,
+      error: "Format JSON tidak valid."
+    }, 400);
+  }
+
+  if (typeof body.is_active !== "boolean") {
+    return json({
+      success: false,
+      error: "is_active harus bernilai true atau false."
+    }, 400);
+  }
+
+  const result = await queryDatabase(
+    env,
+    `UPDATE technicians
+     SET is_active = $1,
+         updated_at = NOW()
+     WHERE id = $2
+     RETURNING id, employee_id, full_name, phone, is_active`,
+    [body.is_active, technicianId]
+  );
+
+  if (result.rowCount === 0) {
+    return json({
+      success: false,
+      error: "Akun teknisi tidak ditemukan."
+    }, 404);
+  }
+
+  // Jika akun dinonaktifkan, cabut seluruh sesi
+  // dan nonaktifkan seluruh perangkatnya.
+  if (!body.is_active) {
+    await queryDatabase(
+      env,
+      `UPDATE technician_sessions
+       SET revoked_at = NOW()
+       WHERE technician_id = $1
+         AND revoked_at IS NULL`,
+      [technicianId]
+    );
+
+    await queryDatabase(
+      env,
+      `UPDATE technician_devices
+       SET is_active = FALSE,
+           updated_at = NOW()
+       WHERE technician_id = $1`,
+      [technicianId]
+    );
+  }
+
+  return json({
+    success: true,
+    message: body.is_active
+      ? "Akun teknisi berhasil diaktifkan."
+      : "Akun teknisi dinonaktifkan. Seluruh sesi login telah dicabut.",
+    data: result.rows[0]
+  });
+}
 export default {
    async scheduled(controller, env, ctx) {
     ctx.waitUntil(
@@ -1400,6 +1634,39 @@ export default {
       // -----------------------------------------------
       // PROTECTED ADMIN ENDPOINTS
       // -----------------------------------------------
+
+      // -----------------------------------------------
+      // TECHNICIAN ACCOUNT MANAGEMENT
+      // -----------------------------------------------
+
+      if (
+        path === "/api/admin/technicians" &&
+        method === "POST"
+      ) {
+        return await createTechnician(request, env);
+      }
+
+      if (
+        path === "/api/admin/technicians" &&
+        method === "GET"
+      ) {
+        return await getTechnicians(request, env);
+      }
+
+      const technicianStatusMatch = path.match(
+        /^\/api\/admin\/technicians\/(\d+)\/status$/
+      );
+
+      if (
+        technicianStatusMatch &&
+        method === "PATCH"
+      ) {
+        return await updateTechnicianStatus(
+          request,
+          env,
+          technicianStatusMatch[1]
+        );
+      }
 
       if (
         path === "/api/admin/upload" &&
