@@ -4037,6 +4037,13 @@ export default {
       return await technicianLogout(request, env);
     }
 
+    if (
+  path === "/api/technician/register-device" &&
+  method === "POST"
+) {
+  return await registerTechnicianDevice(request, env);
+}
+
     if (method === "OPTIONS") {
       return new Response(null, {
         status: 204,
