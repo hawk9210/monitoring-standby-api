@@ -1358,7 +1358,7 @@ async function hashTechnicianPassword(password) {
     ["deriveBits"]
   );
 
-  const iterations = 310000;
+  const iterations = 100000;
 
   const bits = await crypto.subtle.deriveBits(
     {
