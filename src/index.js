@@ -869,6 +869,7 @@ function readNataruExcel(buffer) {
       "JOBID",
       "JOBIDUNIQUEID",
       "UNIQUEID",
+      "JOB_ID / UNIQUE ID",
       "JOBNUMBER"
     ],
     TID: [
