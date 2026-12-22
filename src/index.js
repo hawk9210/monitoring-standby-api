@@ -1995,23 +1995,6 @@ async function technicianLogout(request, env) {
   });
 }
 
-import { Client } from "pg";
-import * as XLSX from "xlsx";
-
-// =====================================================
-// CONFIGURATION
-// =====================================================
-
-const SESSION_DURATION_HOURS = 8;
-const LOGIN_MAX_ATTEMPTS = 5;
-const LOGIN_WINDOW_MINUTES = 15;
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization"
-};
-
 function json(data, status = 200) {
   return Response.json(data, {
     status,
