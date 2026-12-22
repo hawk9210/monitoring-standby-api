@@ -1071,7 +1071,28 @@ async function syncNataru(env) {
   let transactionStarted = false;
 
   try {
+    // Catat bahwa proses pemeriksaan Cron sudah dimulai.
+    // Ini tetap diperbarui meskipun folder JMS gagal dibaca.
+    await queryDatabase(
+      env,
+      `UPDATE nataru_sync_history
+       SET last_checked_at = NOW()
+       WHERE id = (
+         SELECT id
+         FROM nataru_sync_history
+         ORDER BY id DESC
+         LIMIT 1
+       )`
+    );
+
+    console.log("Nataru sync: mulai memeriksa folder JMS.");
+
     const latestFile = await findLatestNataruFile();
+
+    console.log(
+      "Nataru sync: file terbaru ditemukan:",
+      latestFile.filename
+    );
 
     const previous = await queryDatabase(
       env,
@@ -1961,12 +1982,27 @@ async function checkTechnicianSession(request, env) {
 
 export default {
    async scheduled(controller, env, ctx) {
-    ctx.waitUntil(
-      syncNataru(env).then(result => {
-        console.log("Nataru scheduled sync:", result);
-      })
-    );
-  },
+  ctx.waitUntil((async () => {
+    console.log("Nataru Cron terpanggil:", {
+      cron: controller.cron,
+      scheduledTime: new Date(
+        controller.scheduledTime
+      ).toISOString()
+    });
+
+    try {
+      const result = await syncNataru(env);
+
+      console.log("Nataru Cron selesai:", result);
+
+    } catch (error) {
+      console.error(
+        "Nataru Cron gagal:",
+        error.stack || error.message
+      );
+    }
+  })());
+},
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
