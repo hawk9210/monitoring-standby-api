@@ -762,32 +762,23 @@ function parseNataruTimestamp(value) {
   }
 
   // Format sumber: YYYY-MM-DD HH:mm:ss (WIB)
-  const match = String(value ?? "").trim().match(
-    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
-  );
-
-  if (!match) {
-    throw new Error(`Format TIMESTAMP Nataru tidak valid: ${value}`);
-  }
-
-  const [, y, mo, d, h, mi, s] = match;
-  const year = Number(y);
-  const month = Number(mo);
-  const day = Number(d);
-  const hour = Number(h);
-  const minute = Number(mi);
-  const second = Number(s);
+    const calendarDate = new Date(Date.UTC(
+    year, month - 1, day
+  ));
 
   if (
     month < 1 || month > 12 ||
     day < 1 || day > 31 ||
-    hour > 23 || minute > 59 || second > 59
+    hour > 23 || minute > 59 || second > 59 ||
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
   ) {
     throw new Error(`TIMESTAMP Nataru tidak valid: ${value}`);
   }
 
-  // WIB = UTC+7. PostgreSQL menyimpan waktu sebagai UTC.
-  const date = new Date(Date.UTC(
+  // WIB = UTC+7. Konversi boleh melewati pergantian hari.
+  return new Date(Date.UTC(
     year, month - 1, day, hour - 7, minute, second
   ));
 
