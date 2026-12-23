@@ -762,7 +762,32 @@ function parseNataruTimestamp(value) {
   }
 
   // Format sumber: YYYY-MM-DD HH:mm:ss (WIB)
-    const calendarDate = new Date(Date.UTC(
+  const match = String(value ?? "").trim().match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
+  );
+
+  if (!match) {
+    throw new Error(`Format TIMESTAMP Nataru tidak valid: ${value}`);
+  }
+
+  const [
+    ,
+    yearText,
+    monthText,
+    dayText,
+    hourText,
+    minuteText,
+    secondText
+  ] = match;
+
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+
+  const calendarDate = new Date(Date.UTC(
     year, month - 1, day
   ));
 
@@ -774,23 +799,14 @@ function parseNataruTimestamp(value) {
     calendarDate.getUTCMonth() !== month - 1 ||
     calendarDate.getUTCDate() !== day
   ) {
-    throw new Error(`TIMESTAMP Nataru tidak valid: ${value}`);
-  }
-
-  // WIB = UTC+7. Konversi boleh melewati pergantian hari.
-  return new Date(Date.UTC(
-    year, month - 1, day, hour - 7, minute, second
-  ));
-
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
     throw new Error(`Tanggal Nataru tidak valid: ${value}`);
   }
 
-  return date;
+  // Sumber menggunakan WIB (UTC+7).
+  // Konversi ke UTC boleh melewati pergantian hari.
+  return new Date(Date.UTC(
+    year, month - 1, day, hour - 7, minute, second
+  ));
 }
 
 async function findLatestNataruFile() {
