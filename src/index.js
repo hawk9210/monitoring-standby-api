@@ -1954,6 +1954,88 @@ async function getTechnicianSession(request, env) {
   return result.rows[0] || null;
 }
 
+async function registerTechnicianDevice(request, env) {
+  try {
+    // 1. Validasi sesi teknisi
+    const session = await getTechnicianSession(request, env);
+
+    if (!session) {
+      return Response.json(
+        {
+          success: false,
+          error: "Sesi teknisi tidak valid atau sudah berakhir."
+        },
+        { status: 401, headers: corsHeaders }
+      );
+    }
+
+    // 2. Ambil data perangkat
+    const body = await request.json();
+
+    const fcmToken = String(body.fcm_token || "").trim();
+
+    const deviceName = String(
+      body.device_name || session.device_name || "Perangkat Teknisi"
+    ).trim();
+
+    if (!fcmToken) {
+      return Response.json(
+        {
+          success: false,
+          error: "FCM token wajib diisi."
+        },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    // 3. Simpan atau perbarui token FCM
+    await queryDatabase(
+      env,
+      `INSERT INTO technician_devices (
+         technician_id,
+         session_id,
+         fcm_token,
+         device_name,
+         is_active,
+         created_at,
+         updated_at
+       )
+       VALUES ($1, $2, $3, $4, TRUE, NOW(), NOW())
+       ON CONFLICT (fcm_token)
+       DO UPDATE SET
+         technician_id = EXCLUDED.technician_id,
+         session_id = EXCLUDED.session_id,
+         device_name = EXCLUDED.device_name,
+         is_active = TRUE,
+         updated_at = NOW()`,
+      [
+        session.technician_id,
+        session.session_id,
+        fcmToken,
+        deviceName
+      ]
+    );
+
+    // 4. Respons berhasil
+    return Response.json(
+      {
+        success: true,
+        message: "Perangkat berhasil didaftarkan."
+      },
+      { headers: corsHeaders }
+    );
+
+  } catch (error) {
+    return Response.json(
+      {
+        success: false,
+        error: error.message || "Gagal mendaftarkan perangkat."
+      },
+      { status: 500, headers: corsHeaders }
+    );
+  }
+}
+
 // CEK SESI TEKNISI
 async function checkTechnicianSession(request, env) {
   const session = await getTechnicianSession(request, env);
