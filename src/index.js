@@ -1903,43 +1903,88 @@ async function changeTechnicianPassword(request, env) {
 // TECHNICIAN SESSION
 // =============================================
 
-async function getTechnicianSession(request, env) {
-  const authHeader = request.headers.get("Authorization") || "";
-  const token = authHeader.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : "";
+async function registerTechnicianDevice(request, env) {
+  try {
+    // 1. Validasi sesi teknisi
+    const session = await getTechnicianSession(request, env);
 
-  if (!token) {
-    return null;
+    if (!session) {
+      return Response.json(
+        {
+          success: false,
+          error: "Sesi teknisi tidak valid atau sudah berakhir."
+        },
+        { status: 401, headers: corsHeaders }
+      );
+    }
+
+    // 2. Ambil data perangkat
+    const body = await request.json();
+
+    const fcmToken = String(body.fcm_token || "").trim();
+
+    const deviceName = String(
+      body.device_name ||
+      session.device_name ||
+      "Perangkat Teknisi"
+    ).trim();
+
+    if (!fcmToken) {
+      return Response.json(
+        {
+          success: false,
+          error: "FCM token wajib diisi."
+        },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    // 3. Simpan atau perbarui token FCM
+    await queryDatabase(
+      env,
+      `INSERT INTO technician_devices (
+         technician_id,
+         session_id,
+         fcm_token,
+         device_name,
+         is_active,
+         created_at,
+         updated_at
+       )
+       VALUES ($1, $2, $3, $4, TRUE, NOW(), NOW())
+       ON CONFLICT (fcm_token)
+       DO UPDATE SET
+         technician_id = EXCLUDED.technician_id,
+         session_id = EXCLUDED.session_id,
+         device_name = EXCLUDED.device_name,
+         is_active = TRUE,
+         updated_at = NOW()`,
+      [
+        session.technician_id,
+        session.session_id,
+        fcmToken,
+        deviceName
+      ]
+    );
+
+    return Response.json(
+      {
+        success: true,
+        message: "Perangkat berhasil didaftarkan."
+      },
+      { headers: corsHeaders }
+    );
+
+  } catch (error) {
+    return Response.json(
+      {
+        success: false,
+        error: error.message || "Gagal mendaftarkan perangkat."
+      },
+      { status: 500, headers: corsHeaders }
+    );
   }
-
-  const tokenHash = await technicianTokenHash(token);
-
-  const result = await queryDatabase(
-    env,
-    `SELECT
-       s.id AS session_id,
-       s.expires_at,
-       s.device_name,
-       t.id AS technician_id,
-       t.employee_id,
-       t.full_name,
-       t.phone,
-       t.must_change_password,
-       t.is_active
-     FROM technician_sessions s
-     JOIN technicians t ON t.id = s.technician_id
-     WHERE s.token_hash = $1
-       AND s.revoked_at IS NULL
-       AND s.expires_at > NOW()
-       AND t.is_active = TRUE
-     LIMIT 1`,
-    [tokenHash]
-  );
-
-  return result.rows[0] || null;
 }
-
 // CEK SESI TEKNISI
 async function checkTechnicianSession(request, env) {
   const session = await getTechnicianSession(request, env);
